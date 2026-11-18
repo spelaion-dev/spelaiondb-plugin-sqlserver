@@ -10,6 +10,8 @@
 //!   login may signal its backends, which keeps the session as on SQL Server, otherwise with
 //!   `KILL`, which ends it, saying so. `@@SPID` is the PostgreSQL backend's process id.
 //! - It has no plans (`DBCC USEROPTIONS` and `SET SHOWPLAN_XML` are not supported).
+//! - Its `sys.sql_expression_dependencies` is always empty: what a view reads, and what reads a
+//!   table, is said untracked (`details.rs`).
 
 use spelaion_driver_api::{ConnectParams, Result};
 

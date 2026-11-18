@@ -18,6 +18,8 @@ says only what is different in this repository.
   `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
   one: both go through `introspect::describe`, with or without the table's name, so the two
   cannot differ (`tests/sqlserver.rs` compares them, and so does SpelaionDB's conformance set).
+  `details.rs` reads a relation's properties, partitions and dependencies (SpelaionDB's
+  SDB-393).
 - `src/bin/spelaiondb-plugin-sqlserver.rs`: the program. It hands the driver to
   `spelaion_plugin_sdk::run` and nothing else.
 - `tests/sqlserver.rs`: the driver's tests against a real server. `tests/conformance.rs`:
