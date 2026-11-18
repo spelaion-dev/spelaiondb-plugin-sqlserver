@@ -35,7 +35,7 @@ fn literal(text: &str) -> String {
 }
 
 /// The object, by schema and name, as `object_id` reads it.
-const OBJECT: &str = "object_id(quotename(@P1) + '.' + quotename(@P2))";
+pub(crate) const OBJECT: &str = "object_id(quotename(@P1) + '.' + quotename(@P2))";
 
 pub async fn relation_definition(
     conn: &SqlServerConnection,

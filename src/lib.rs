@@ -8,6 +8,7 @@
 mod babelfish;
 mod ddl;
 mod decode;
+mod details;
 use spelaion_dialect::sqlserver as dialect;
 mod introspect;
 mod localdb;
@@ -23,10 +24,10 @@ use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use spelaion_driver_api::{
     CancelHandle, Capabilities, Cell, ColumnKind, ConnectParams, Connection, ContextDialect,
-    DatabaseContext, Driver, DriverError, EventStream, ExecEvent, ExecOptions, InsertTarget,
-    KeepAlive, LikeFilter, NameFilter, Notice, ObjectInfo, PlanMode, ReferencingKey, Result,
-    ResultSchema, SchemaColumn, SchemaInfo, SchemaObject, ServerObject, TableInfo, TextRows,
-    TlsMode, TransactionState,
+    DatabaseContext, Dependencies, Driver, DriverError, EventStream, ExecEvent, ExecOptions,
+    InsertTarget, KeepAlive, LikeFilter, NameFilter, Notice, ObjectInfo, ObjectProperty,
+    Partitioning, PlanMode, ReferencingKey, Result, ResultSchema, SchemaColumn, SchemaInfo,
+    SchemaObject, ServerObject, TableInfo, TextRows, TlsMode, TransactionState,
 };
 use tiberius::{AuthMethod, Client, ColumnType, Config, EncryptionLevel, QueryItem};
 use tokio::net::TcpStream;
@@ -265,6 +266,7 @@ impl Driver for SqlServerDriver {
         Ok(Box::new(SqlServerConnection {
             requests,
             cancel: Arc::new(SqlServerCancel(cancels)),
+            records_expressions: explain,
             capabilities: Capabilities {
                 transactions: true,
                 cancel: true,
@@ -921,6 +923,8 @@ struct SqlServerConnection {
     requests: mpsc::Sender<Request>,
     cancel: Arc<SqlServerCancel>,
     capabilities: Capabilities,
+    /// Whether `sys.sql_expression_dependencies` is kept: Babelfish has it, always empty.
+    records_expressions: bool,
 }
 
 fn closed() -> DriverError {
@@ -1183,6 +1187,18 @@ impl Connection for SqlServerConnection {
 
     async fn relation_definition(&self, schema: &str, name: &str) -> Result<String> {
         ddl::relation_definition(self, schema, name).await
+    }
+
+    async fn object_properties(&self, schema: &str, name: &str) -> Result<Vec<ObjectProperty>> {
+        details::properties(self, schema, name).await
+    }
+
+    async fn table_partitions(&self, schema: &str, name: &str) -> Result<Option<Partitioning>> {
+        details::partitions(self, schema, name).await
+    }
+
+    async fn object_dependencies(&self, schema: &str, name: &str) -> Result<Option<Dependencies>> {
+        details::dependencies(self, schema, name).await
     }
 
     async fn procedure_call(&self, object: &SchemaObject) -> Result<String> {

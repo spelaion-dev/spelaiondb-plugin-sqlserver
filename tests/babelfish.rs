@@ -259,3 +259,79 @@ async fn a_cancel_stops_a_babelfish_query_and_keeps_the_session() {
     .await;
     assert_eq!(running, ["0"]);
 }
+
+/// A relation's details (SpelaionDB's SDB-393): Babelfish tells the partitions, the keys and the
+/// triggers, and keeps `sys.sql_expression_dependencies` empty, so views and routines are said
+/// untracked rather than shown as nothing.
+#[tokio::test]
+async fn babelfish_tells_the_details_it_records() {
+    use spelaion_driver_api::DependencyKind;
+    let Some(params) = params("master") else {
+        return;
+    };
+    let conn = SqlServerDriver.connect(&params).await.unwrap();
+    for sql in [
+        "DROP VIEW IF EXISTS dbo.bf_det_view",
+        "DROP TABLE IF EXISTS dbo.bf_det_child",
+        "DROP TABLE IF EXISTS dbo.bf_det_parent",
+        "DROP TABLE IF EXISTS dbo.bf_det_sales",
+        "IF EXISTS (SELECT 1 FROM sys.partition_schemes WHERE name = 'bf_det_ps') DROP PARTITION SCHEME bf_det_ps",
+        "IF EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = 'bf_det_pf') DROP PARTITION FUNCTION bf_det_pf",
+        "CREATE TABLE dbo.bf_det_parent (id int PRIMARY KEY)",
+        "CREATE TABLE dbo.bf_det_child (id int PRIMARY KEY, parent int CONSTRAINT bf_det_fk REFERENCES dbo.bf_det_parent (id))",
+        "CREATE VIEW dbo.bf_det_view AS SELECT id FROM dbo.bf_det_parent",
+        "CREATE TRIGGER dbo.bf_det_tr ON dbo.bf_det_parent AFTER INSERT AS BEGIN SELECT 1 END",
+        "CREATE PARTITION FUNCTION bf_det_pf (int) AS RANGE RIGHT FOR VALUES (2025, 2026)",
+        "CREATE PARTITION SCHEME bf_det_ps AS PARTITION bf_det_pf ALL TO ([PRIMARY])",
+        "CREATE TABLE dbo.bf_det_sales (y int) ON bf_det_ps (y)",
+    ] {
+        ok(&*conn, sql).await;
+    }
+
+    let properties = conn.object_properties("dbo", "bf_det_parent").await;
+    let properties = properties.unwrap();
+    for name in ["owner", "created"] {
+        assert!(properties.iter().any(|p| p.name == name), "{properties:?}");
+    }
+    let plain = conn.table_partitions("dbo", "bf_det_parent").await;
+    assert_eq!(plain.unwrap(), None);
+    let sales = conn.table_partitions("dbo", "bf_det_sales").await.unwrap();
+    let sales = sales.expect("partitioned");
+    assert_eq!((&*sales.method, &*sales.key), ("range right", "y"));
+    let bounds: Vec<_> = sales
+        .partitions
+        .iter()
+        .map(|p| p.bound.as_deref())
+        .collect();
+    assert_eq!(
+        bounds,
+        [Some("< 2025"), Some(">= 2025 and < 2026"), Some(">= 2026")]
+    );
+
+    let parent = conn.object_dependencies("dbo", "bf_det_parent").await;
+    let parent = parent.unwrap().expect("told");
+    let used_by: Vec<_> = parent.used_by.iter().map(|d| (d.kind, &*d.name)).collect();
+    assert_eq!(
+        used_by,
+        [
+            (DependencyKind::ForeignKey, "bf_det_child"),
+            (DependencyKind::Trigger, "bf_det_tr"),
+        ]
+    );
+    assert!(parent.untracked.contains(&DependencyKind::View));
+    assert!(!parent.untracked.contains(&DependencyKind::Table));
+    let view = conn.object_dependencies("dbo", "bf_det_view").await;
+    let view = view.unwrap().expect("told");
+    assert!(view.uses.is_empty() && view.untracked.contains(&DependencyKind::Table));
+
+    for sql in [
+        "DROP VIEW dbo.bf_det_view",
+        "DROP TABLE dbo.bf_det_child",
+        "DROP TABLE dbo.bf_det_parent",
+        "DROP TABLE dbo.bf_det_sales",
+        "DROP PARTITION SCHEME bf_det_ps",
+        "DROP PARTITION FUNCTION bf_det_pf",
+    ] {
+        ok(&*conn, sql).await;
+    }
+}
