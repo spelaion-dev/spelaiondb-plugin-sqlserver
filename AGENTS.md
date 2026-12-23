@@ -15,6 +15,9 @@ says only what is different in this repository.
   text with their native type, exactly as the server writes them (ADR-005 and ADR-006 there).
   The explorer's objects are in `objects.rs` and `introspect.rs`, `ddl.rs` writes definitions
   and `plan.rs` reads the plans.
+  `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
+  one: both go through `introspect::describe`, with or without the table's name, so the two
+  cannot differ (`tests/sqlserver.rs` compares them, and so does SpelaionDB's conformance set).
 - `src/bin/spelaiondb-plugin-sqlserver.rs`: the program. It hands the driver to
   `spelaion_plugin_sdk::run` and nothing else.
 - `tests/sqlserver.rs`: the driver's tests against a real server. `tests/conformance.rs`:

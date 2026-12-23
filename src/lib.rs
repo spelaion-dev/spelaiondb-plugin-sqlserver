@@ -1157,6 +1157,10 @@ impl Connection for SqlServerConnection {
         introspect::describe_table(self, schema, name).await
     }
 
+    async fn describe_tables(&self, schema: &str) -> Result<Option<Vec<TableInfo>>> {
+        introspect::describe_tables(self, schema).await.map(Some)
+    }
+
     async fn list_columns(&self, schema: &str) -> Result<Vec<SchemaColumn>> {
         introspect::list_columns(self, schema).await
     }

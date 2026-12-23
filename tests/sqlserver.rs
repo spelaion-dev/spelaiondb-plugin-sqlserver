@@ -974,6 +974,78 @@ async fn introspection_describes_tables() {
     assert!(version.starts_with("16."), "{version}");
 }
 
+/// Every table of a schema in one table's catalog queries (SpelaionDB's SDB-220) is each table
+/// exactly as `describe_table` describes it: composite and
+/// self-referencing keys, a key into another schema, index names that several tables share,
+/// unique, check, included columns, defaults, comments, a table with no keys and names that need
+/// quoting. Views are not tables.
+#[tokio::test]
+async fn describe_tables_is_describe_table_for_every_table() {
+    let Some(conn) = connect().await else { return };
+    exec_all(
+        &*conn,
+        "drop view if exists batched.big;
+         drop table if exists batched.[the ]]lines'];
+         drop table if exists batched.lonely;
+         drop table if exists batched.customer;
+         drop table if exists batched_other.region;
+         if schema_id('batched') is null exec('create schema batched');
+         if schema_id('batched_other') is null exec('create schema batched_other');
+         create table batched_other.region (code char(2) constraint region_pk primary key);
+         create table batched.customer (
+             id int constraint batched_customer_pk primary key,
+             email nvarchar(80) not null default N'x' constraint batched_email unique,
+             referrer int constraint batched_referrer references batched.customer (id),
+             region char(2) constraint batched_region references batched_other.region (code),
+             constraint batched_positive check (id > 0));
+         create index shared on batched.customer (region desc, email);
+         create table batched.[the ]]lines'] (
+             n int, order_id int, [the customer] int, total decimal(12, 2),
+             constraint batched_lines_pk primary key (order_id, n),
+             constraint batched_lines_uk unique ([the customer], n),
+             constraint batched_lines_fk foreign key ([the customer])
+                 references batched.customer (id),
+             constraint batched_total check (total >= 0));
+         create index shared on batched.[the ]]lines'] (total) include ([the customer]);
+         create table batched.lonely (note varchar(max));
+         exec('create view batched.big as select * from batched.customer');
+         exec sp_addextendedproperty 'MS_Description', N'Every customer', 'schema', 'batched', 'table', 'customer';
+         exec sp_addextendedproperty 'MS_Description', N'Where we write', 'schema', 'batched', 'table', 'customer', 'column', 'email'",
+    )
+    .await;
+    let all = conn.describe_tables("batched").await.unwrap();
+    let all = all.expect("every table at once");
+    let names: Vec<_> = all.iter().map(|t| t.object.name.as_str()).collect();
+    assert_eq!(names, ["customer", "lonely", "the ]lines'"]);
+    for table in &all {
+        let one = conn.describe_table("batched", &table.object.name).await;
+        assert_eq!(*table, one.unwrap());
+    }
+    let (customer, lonely, lines) = (&all[0], &all[1], &all[2]);
+    assert_eq!(customer.object.comment.as_deref(), Some("Every customer"));
+    assert_eq!(
+        customer.columns[1].comment.as_deref(),
+        Some("Where we write")
+    );
+    let targets: Vec<_> = customer
+        .foreign_keys
+        .iter()
+        .map(|k| (k.referenced_schema.as_str(), k.referenced_table.as_str()))
+        .collect();
+    assert_eq!(
+        targets,
+        [("batched", "customer"), ("batched_other", "region")]
+    );
+    // In the key's order, not the columns'.
+    assert_eq!(lines.primary_key, ["order_id", "n"]);
+    assert_eq!(lines.constraints[0].columns, ["order_id", "n"]);
+    assert_eq!(lines.foreign_keys[0].columns, ["the customer"]);
+    assert_eq!((lines.constraints.len(), lines.indexes.len()), (3, 3));
+    assert!(lonely.primary_key.is_empty() && lonely.constraints.is_empty());
+    // A schema that is not there has no tables, which is not "no batched read".
+    assert_eq!(conn.describe_tables("missing").await.unwrap(), Some(vec![]));
+}
+
 #[tokio::test]
 async fn explorer_lists_routines_sequences_triggers_synonyms_and_types() {
     let Some(conn) = connect().await else { return };
