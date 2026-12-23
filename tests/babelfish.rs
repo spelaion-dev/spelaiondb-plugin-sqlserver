@@ -151,6 +151,9 @@ async fn babelfish_logs_in_runs_batches_and_answers_the_catalog() {
         columns,
         ["id int", "name nvarchar(50)", "amount decimal(10,2)"]
     );
+    let all = conn.describe_tables("dbo").await.unwrap();
+    let all = all.expect("every table at once");
+    assert!(all.contains(&table), "{all:?}");
     assert!(conn.list_server_objects().await.is_ok());
 
     // Bound values, as the data search sends them.

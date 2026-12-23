@@ -2,6 +2,8 @@
 //! connection is in. Lists are grouped here rather than with `STRING_AGG`, which SQL Server
 //! only has from 2017.
 
+use std::collections::HashMap;
+
 use spelaion_driver_api::{
     ColumnInfo, ConstraintInfo, ConstraintKind, DriverError, ForeignKeyInfo, IndexInfo, LikeFilter,
     ObjectInfo, ObjectKind, ReferencingKey, Result, SchemaColumn, SchemaInfo, TableInfo,
@@ -155,31 +157,165 @@ pub async fn describe_table(
     schema: &str,
     name: &str,
 ) -> Result<TableInfo> {
-    let object = objects(conn, schema, Some(name), &LikeFilter::default())
+    describe(conn, schema, Some(name))
         .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| DriverError::Other(format!("{schema}.{name} does not exist")))?;
-    let qualified = vec![schema.to_string(), name.to_string()];
+        .pop()
+        .ok_or_else(|| DriverError::Other(format!("{schema}.{name} does not exist")))
+}
 
-    let rows = conn
+/// Every table of `schema`, views left out, ordered by name, in as many catalog queries as one
+/// table takes (SpelaionDB's SDB-220): the same queries without the table's name, so each is
+/// exactly what [`describe_table`] says of it.
+pub async fn describe_tables(conn: &SqlServerConnection, schema: &str) -> Result<Vec<TableInfo>> {
+    describe(conn, schema, None).await
+}
+
+type Row = Vec<Option<String>>;
+
+/// The rows of a query whose first column is the table's name, by table. Their order is kept.
+fn by_table(rows: Vec<Row>) -> HashMap<String, Vec<Row>> {
+    let mut tables: HashMap<String, Vec<Row>> = HashMap::new();
+    for mut row in rows {
+        let table = text(&row, 0);
+        row.drain(..1);
+        tables.entry(table).or_default().push(row);
+    }
+    tables
+}
+
+/// One table or view (`name`), or every table of the schema.
+async fn describe(
+    conn: &SqlServerConnection,
+    schema: &str,
+    name: Option<&str>,
+) -> Result<Vec<TableInfo>> {
+    let mut objects = objects(conn, schema, name, &LikeFilter::default()).await?;
+    if name.is_none() {
+        objects.retain(|object| object.kind == ObjectKind::Table);
+    }
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The tables and views the queries are about, as `o`: the schema's, or only the one named.
+    let mut params = vec![schema.to_string()];
+    params.extend(name.map(str::to_string));
+    let relations = format!(
+        "s.name = @P1 and o.type in ('U', 'V') and o.is_ms_shipped = 0{}",
+        if name.is_some() {
+            " and o.name = @P2"
+        } else {
+            ""
+        }
+    );
+
+    let columns = conn
         .rows(
-            "select c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, \
-                    dc.definition, cast(ep.value as nvarchar(4000)) \
-             from sys.columns c \
-             join sys.types t on t.user_type_id = c.user_type_id \
-             left join sys.default_constraints dc on dc.object_id = c.default_object_id \
-             left join sys.extended_properties ep \
-               on ep.class = 1 and ep.major_id = c.object_id and ep.minor_id = c.column_id \
-              and ep.name = 'MS_Description' \
-             where c.object_id = object_id(quotename(@P1) + '.' + quotename(@P2)) \
-             order by c.column_id",
-            qualified.clone(),
+            &format!(
+                "select o.name, c.name, t.name, c.max_length, c.precision, c.scale, \
+                        c.is_nullable, dc.definition, cast(ep.value as nvarchar(4000)) \
+                 from sys.columns c \
+                 join sys.objects o on o.object_id = c.object_id \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 join sys.types t on t.user_type_id = c.user_type_id \
+                 left join sys.default_constraints dc on dc.object_id = c.default_object_id \
+                 left join sys.extended_properties ep \
+                   on ep.class = 1 and ep.major_id = c.object_id and ep.minor_id = c.column_id \
+                  and ep.name = 'MS_Description' \
+                 where {relations} \
+                 order by o.name, c.column_id"
+            ),
+            params.clone(),
         )
         .await?;
+    // One row per index column, in order.
+    let indexes = conn
+        .rows(
+            &format!(
+                "select o.name, i.name, i.is_unique, i.is_primary_key, i.type_desc, c.name, \
+                        ic.is_descending_key \
+                 from sys.indexes i \
+                 join sys.objects o on o.object_id = i.object_id \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 join sys.index_columns ic \
+                   on ic.object_id = i.object_id and ic.index_id = i.index_id \
+                 join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
+                 where {relations} and i.name is not null and ic.is_included_column = 0 \
+                 order by o.name, i.is_primary_key desc, i.name, ic.key_ordinal"
+            ),
+            params.clone(),
+        )
+        .await?;
+    let foreign_keys = conn
+        .rows(
+            &format!(
+                "select o.name, fk.name, pc.name, schema_name(rt.schema_id), rt.name, rc.name \
+                 from sys.foreign_keys fk \
+                 join sys.objects o on o.object_id = fk.parent_object_id \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 join sys.foreign_key_columns fkc on fkc.constraint_object_id = fk.object_id \
+                 join sys.columns pc \
+                   on pc.object_id = fkc.parent_object_id and pc.column_id = fkc.parent_column_id \
+                 join sys.tables rt on rt.object_id = fkc.referenced_object_id \
+                 join sys.columns rc \
+                   on rc.object_id = fkc.referenced_object_id \
+                  and rc.column_id = fkc.referenced_column_id \
+                 where {relations} \
+                 order by o.name, fk.name, fkc.constraint_column_id"
+            ),
+            params.clone(),
+        )
+        .await?;
+    // Primary key and unique constraints (one row per column, in order), then checks.
+    let constraints = conn
+        .rows(
+            &format!(
+                "select o.name, kc.name, kc.type, c.name, null, \
+                        case kc.type when 'PK' then 0 else 1 end, ic.key_ordinal \
+                 from sys.key_constraints kc \
+                 join sys.objects o on o.object_id = kc.parent_object_id \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 join sys.index_columns ic \
+                   on ic.object_id = kc.parent_object_id and ic.index_id = kc.unique_index_id \
+                 join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
+                 where {relations} and ic.is_included_column = 0 \
+                 union all \
+                 select o.name, cc.name, 'C', null, cc.definition, 2, 0 \
+                 from sys.check_constraints cc \
+                 join sys.objects o on o.object_id = cc.parent_object_id \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 where {relations} \
+                 order by 1, 6, 2, 7"
+            ),
+            params,
+        )
+        .await?;
+
+    let mut columns = by_table(columns);
+    let mut indexes = by_table(indexes);
+    let mut foreign_keys = by_table(foreign_keys);
+    let mut constraints = by_table(constraints);
+    Ok(objects
+        .into_iter()
+        .map(|object| {
+            let of = |rows: &mut HashMap<String, Vec<Row>>| {
+                rows.remove(&object.name).unwrap_or_default()
+            };
+            let (primary_key, indexes) = table_indexes(schema, &object.name, &of(&mut indexes));
+            TableInfo {
+                columns: table_columns(&of(&mut columns)),
+                primary_key,
+                indexes,
+                foreign_keys: table_foreign_keys(&of(&mut foreign_keys)),
+                constraints: table_constraints(&of(&mut constraints)),
+                object,
+            }
+        })
+        .collect())
+}
+
+fn table_columns(rows: &[Row]) -> Vec<ColumnInfo> {
     let number = |row: &[Option<String>], i| text(row, i).parse::<i64>().unwrap_or(0);
-    let columns = rows
-        .iter()
+    rows.iter()
         .map(|row| ColumnInfo {
             name: text(row, 0),
             native_type: native_type(
@@ -192,24 +328,14 @@ pub async fn describe_table(
             default: row.get(6).cloned().flatten(),
             comment: row.get(7).cloned().flatten().filter(|c| !c.is_empty()),
         })
-        .collect();
+        .collect()
+}
 
-    // One row per index column, in order; grouped by index.
-    let rows = conn
-        .rows(
-            "select i.name, i.is_unique, i.is_primary_key, i.type_desc, c.name, ic.is_descending_key \
-             from sys.indexes i \
-             join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
-             join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
-             where i.object_id = object_id(quotename(@P1) + '.' + quotename(@P2)) \
-               and i.name is not null and ic.is_included_column = 0 \
-             order by i.is_primary_key desc, i.name, ic.key_ordinal",
-            qualified.clone(),
-        )
-        .await?;
+/// The primary key's columns and the indexes of `schema.name`.
+fn table_indexes(schema: &str, name: &str, rows: &[Row]) -> (Vec<String>, Vec<IndexInfo>) {
     let mut indexes: Vec<(IndexInfo, String, Vec<String>)> = Vec::new();
     let mut primary_key = Vec::new();
-    for row in &rows {
+    for row in rows {
         let index_name = text(row, 0);
         let column = text(row, 4);
         let column_sql = if flag(row, 5) {
@@ -250,22 +376,12 @@ pub async fn describe_table(
             index
         })
         .collect();
+    (primary_key, indexes)
+}
 
-    let rows = conn
-        .rows(
-            "select fk.name, pc.name, schema_name(rt.schema_id), rt.name, rc.name \
-             from sys.foreign_keys fk \
-             join sys.foreign_key_columns fkc on fkc.constraint_object_id = fk.object_id \
-             join sys.columns pc on pc.object_id = fkc.parent_object_id and pc.column_id = fkc.parent_column_id \
-             join sys.tables rt on rt.object_id = fkc.referenced_object_id \
-             join sys.columns rc on rc.object_id = fkc.referenced_object_id and rc.column_id = fkc.referenced_column_id \
-             where fk.parent_object_id = object_id(quotename(@P1) + '.' + quotename(@P2)) \
-             order by fk.name, fkc.constraint_column_id",
-            qualified.clone(),
-        )
-        .await?;
+fn table_foreign_keys(rows: &[Row]) -> Vec<ForeignKeyInfo> {
     let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
-    for row in &rows {
+    for row in rows {
         let fk_name = text(row, 0);
         match foreign_keys.last_mut() {
             Some(fk) if fk.name == fk_name => {
@@ -281,26 +397,12 @@ pub async fn describe_table(
             }),
         }
     }
+    foreign_keys
+}
 
-    // Primary key and unique constraints (one row per column), then checks.
-    let rows = conn
-        .rows(
-            "select kc.name, kc.type, c.name, null, case kc.type when 'PK' then 0 else 1 end \
-             from sys.key_constraints kc \
-             join sys.index_columns ic \
-               on ic.object_id = kc.parent_object_id and ic.index_id = kc.unique_index_id \
-             join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id \
-             where kc.parent_object_id = object_id(quotename(@P1) + '.' + quotename(@P2)) \
-               and ic.is_included_column = 0 \
-             union all \
-             select cc.name, 'C', null, cc.definition, 2 from sys.check_constraints cc \
-             where cc.parent_object_id = object_id(quotename(@P1) + '.' + quotename(@P2)) \
-             order by 5, 1",
-            qualified,
-        )
-        .await?;
+fn table_constraints(rows: &[Row]) -> Vec<ConstraintInfo> {
     let mut constraints: Vec<ConstraintInfo> = Vec::new();
-    for row in &rows {
+    for row in rows {
         let constraint = text(row, 0);
         let kind = match text(row, 1).trim() {
             "PK" => ConstraintKind::PrimaryKey,
@@ -343,15 +445,7 @@ pub async fn describe_table(
             ConstraintKind::Check => {}
         }
     }
-
-    Ok(TableInfo {
-        object,
-        columns,
-        primary_key,
-        indexes,
-        foreign_keys,
-        constraints,
-    })
+    constraints
 }
 
 /// The foreign keys pointing to `schema.name`, from any schema of the database.
